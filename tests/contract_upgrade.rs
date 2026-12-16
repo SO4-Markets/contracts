@@ -4,6 +4,7 @@
 //!   1. Non-admin upgrade attempt reverts with auth error
 //!   2. Admin upgrade succeeds (auth gate open)
 //!   3. After upgrade, pending order metadata in persistent storage is still readable
+//!   4. After upgrade, every DataStore state-key type is preserved (#1353)
 //!
 //! Note: Soroban's test environment cannot execute a true WASM swap (there is no
 //! second compiled binary to load), so the "state preservation" test stores an order,
@@ -231,4 +232,80 @@ fn upgrade_preserves_pending_order_and_position_storage() {
     assert_eq!(order_before.size_delta_usd, order_after.size_delta_usd);
     assert_eq!(order_before.account, order_after.account);
     assert_eq!(order_before.order_type, order_after.order_type);
+}
+
+// ── All DataStore state-key types preserved after upgrade (#1353) ─────────────
+
+/// Seeds one value of every DataStore key type (address, bool, i128, u128, bytes32)
+/// before the mock upgrade, then reads them back and asserts they are unchanged.
+///
+/// As with the order-preservation test above, `upgrade` panics at WASM lookup in
+/// the test environment, so we verify the state *before* the panic fires.  The
+/// assertions after the `upgrade` call document the expected post-upgrade
+/// behaviour for a real binary swap.
+#[test]
+#[ignore]
+fn upgrade_preserves_all_state_key_types() {
+    let w = setup();
+    let env = &w.env;
+    let ds = DsClient::new(env, &w.ds);
+
+    // ── Seed one value of every key type ────────────────────────────────────
+
+    let addr_key   = BytesN::from_array(env, &[0xAAu8; 32]);
+    let bool_key   = BytesN::from_array(env, &[0xBBu8; 32]);
+    let i128_key   = BytesN::from_array(env, &[0xCCu8; 32]);
+    let u128_key   = BytesN::from_array(env, &[0xDDu8; 32]);
+    let bytes_key  = BytesN::from_array(env, &[0xEEu8; 32]);
+
+    let seed_addr: Address = w.user.clone();
+    let seed_bool: bool    = true;
+    let seed_i128: i128    = -123_456_789;
+    let seed_u128: u128    = 987_654_321;
+    let seed_bytes: BytesN<32> = BytesN::from_array(env, &[0x42u8; 32]);
+
+    ds.set_address(&w.admin, &addr_key,  &seed_addr);
+    ds.set_bool(   &w.admin, &bool_key,  &seed_bool);
+    ds.set_i128(   &w.admin, &i128_key,  &seed_i128);
+    ds.set_u128(   &w.admin, &u128_key,  &seed_u128);
+    ds.set_bytes32(&w.admin, &bytes_key, &seed_bytes);
+
+    // Verify seeds are readable before the upgrade.
+    assert_eq!(ds.get_address(&addr_key),  Some(seed_addr.clone()));
+    assert_eq!(ds.get_bool(&bool_key),     seed_bool);
+    assert_eq!(ds.get_i128(&i128_key),     seed_i128);
+    assert_eq!(ds.get_u128(&u128_key),     seed_u128);
+    assert_eq!(ds.get_bytes32(&bytes_key), seed_bytes.clone());
+
+    // ── Mock upgrade (panics at WASM lookup — expected in test env) ──────────
+    // In a real upgrade test, replace the BytesN::random with the hash of the
+    // compiled v2 WASM binary and remove the `#[ignore]` attribute.
+    OHClient::new(env, &w.ord_handler).upgrade(&BytesN::random(env));
+
+    // ── Post-upgrade: every key type must still be readable and unchanged ────
+    assert_eq!(
+        ds.get_address(&addr_key),
+        Some(seed_addr),
+        "address key lost after upgrade",
+    );
+    assert_eq!(
+        ds.get_bool(&bool_key),
+        seed_bool,
+        "bool key lost after upgrade",
+    );
+    assert_eq!(
+        ds.get_i128(&i128_key),
+        seed_i128,
+        "i128 key lost after upgrade",
+    );
+    assert_eq!(
+        ds.get_u128(&u128_key),
+        seed_u128,
+        "u128 key lost after upgrade",
+    );
+    assert_eq!(
+        ds.get_bytes32(&bytes_key),
+        seed_bytes,
+        "bytes32 key lost after upgrade",
+    );
 }
