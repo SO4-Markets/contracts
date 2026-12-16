@@ -1,8 +1,20 @@
-//! Integration tests for issue #269: zero-amount validation on order, deposit, and withdrawal creation.
+//! Zero-amount validation tests for all public entry points that accept an amount
+//! field (#269, #1358).
 //!
-//! Verifies that create_order with size_delta_usd = 0 on a position order type
-//! produces a typed Error::ZeroSizeDelta rather than a panic, and that the
-//! deposit and withdrawal handlers similarly reject zero-amount inputs.
+//! ## Coverage matrix
+//!
+//! | Entry point                       | Test function                                  | Expected outcome            |
+//! |-----------------------------------|------------------------------------------------|-----------------------------|
+//! | `create_order` MarketIncrease     | `market_increase_with_zero_size_reverts`       | ZeroSizeDelta               |
+//! | `create_order` LimitIncrease      | `limit_increase_with_zero_size_reverts`        | ZeroSizeDelta               |
+//! | `create_order` MarketDecrease     | `market_decrease_with_zero_size_reverts`       | ZeroSizeDelta               |
+//! | `create_order` LimitDecrease      | `limit_decrease_with_zero_size_reverts`        | ZeroSizeDelta               |
+//! | `create_order` StopLossDecrease   | `stop_loss_decrease_with_zero_size_reverts`    | ZeroSizeDelta               |
+//! | `create_order` MarketSwap         | `swap_order_with_zero_size_succeeds`           | allowed (size unused)       |
+//! | `create_order` LimitSwap          | `limit_swap_with_zero_collateral_reverts`      | error (zero collateral)     |
+//! | `create_deposit`                  | `deposit_with_zero_amounts_reverts`            | ZeroDeposit                 |
+//! | `create_deposit`                  | `deposit_with_zero_long_only_reverts`          | ZeroDeposit                 |
+//! | `create_withdrawal`               | `withdrawal_with_zero_amount_reverts`          | ZeroWithdrawal              |
 
 #![cfg(test)]
 
@@ -314,6 +326,129 @@ fn deposit_with_zero_amounts_reverts() {
     );
 
     assert!(result.is_err(), "zero-amount deposit must revert");
+}
+
+// ── Issue #1358: LimitDecrease / StopLossDecrease / LimitSwap must also reject zero amounts ──
+
+#[test]
+fn limit_decrease_with_zero_size_reverts() {
+    let w = setup();
+    let env = &w.env;
+
+    let result = OHClient::new(env, &w.ord_handler).try_create_order(
+        &w.user,
+        &CreateOrderParams {
+            receiver: w.user.clone(),
+            market: w.market_tk.clone(),
+            initial_collateral_token: w.long_tk.clone(),
+            swap_path: Vec::new(env),
+            size_delta_usd: 0,
+            collateral_delta_amount: 0,
+            trigger_price: 1_900 * 10_i128.pow(30),
+            acceptable_price: 1_800 * 10_i128.pow(30),
+            execution_fee: 0,
+            min_output_amount: 0,
+            order_type: OrderType::LimitDecrease,
+            is_long: true,
+            expiry_ledger: None,
+            on_behalf_of: None,
+        },
+    );
+
+    assert_eq!(
+        result,
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            OrderError::ZeroSizeDelta as u32
+        ))),
+        "LimitDecrease with size_delta_usd=0 must revert (#1358)"
+    );
+}
+
+#[test]
+fn stop_loss_decrease_with_zero_size_reverts() {
+    let w = setup();
+    let env = &w.env;
+
+    let result = OHClient::new(env, &w.ord_handler).try_create_order(
+        &w.user,
+        &CreateOrderParams {
+            receiver: w.user.clone(),
+            market: w.market_tk.clone(),
+            initial_collateral_token: w.long_tk.clone(),
+            swap_path: Vec::new(env),
+            size_delta_usd: 0,
+            collateral_delta_amount: 0,
+            trigger_price: 1_500 * 10_i128.pow(30),
+            acceptable_price: 1_400 * 10_i128.pow(30),
+            execution_fee: 0,
+            min_output_amount: 0,
+            order_type: OrderType::StopLossDecrease,
+            is_long: true,
+            expiry_ledger: None,
+            on_behalf_of: None,
+        },
+    );
+
+    assert_eq!(
+        result,
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            OrderError::ZeroSizeDelta as u32
+        ))),
+        "StopLossDecrease with size_delta_usd=0 must revert (#1358)"
+    );
+}
+
+#[test]
+fn limit_swap_with_zero_collateral_reverts() {
+    let w = setup();
+    let env = &w.env;
+
+    // LimitSwap uses collateral_delta_amount for the swap input; zero is invalid.
+    let result = OHClient::new(env, &w.ord_handler).try_create_order(
+        &w.user,
+        &CreateOrderParams {
+            receiver: w.user.clone(),
+            market: w.market_tk.clone(),
+            initial_collateral_token: w.long_tk.clone(),
+            swap_path: Vec::new(env),
+            size_delta_usd: 0,
+            collateral_delta_amount: 0,
+            trigger_price: 1_900 * 10_i128.pow(30),
+            acceptable_price: 1_800 * 10_i128.pow(30),
+            execution_fee: 0,
+            min_output_amount: 0,
+            order_type: OrderType::LimitSwap,
+            is_long: false,
+            expiry_ledger: None,
+            on_behalf_of: None,
+        },
+    );
+
+    assert!(result.is_err(), "LimitSwap with zero collateral must revert (#1358)");
+}
+
+// ── Issue #1358: deposit with only one side zero must also revert ─────────────
+
+#[test]
+fn deposit_with_zero_long_only_reverts() {
+    let w = setup();
+    let env = &w.env;
+
+    let result = DHClient::new(env, &w.dep_handler).try_create_deposit(
+        &w.user,
+        &CreateDepositParams {
+            receiver: w.user.clone(),
+            market: w.market_tk.clone(),
+            initial_long_token: w.long_tk.clone(),
+            initial_short_token: w.short_tk.clone(),
+            long_token_amount: 0,
+            short_token_amount: 0,
+            min_market_tokens: 0,
+            execution_fee: 0,
+        },
+    );
+
+    assert!(result.is_err(), "deposit with long_token_amount=0 and short_token_amount=0 must revert (#1358)");
 }
 
 // ── Issue #269: withdrawal with zero market token amount → ZeroWithdrawal ─────
