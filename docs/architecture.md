@@ -186,7 +186,7 @@ Position keys are deterministic sha256 hashes (issue #234):
 position_key = sha256("POSITION" ‖ account ‖ market ‖ collateral_token ‖ is_long)
 ```
 
-(See `libs/keys/src/lib.rs` lines 201–216.)
+(See `libs/keys/src/lib.rs` lines 201–216 and `docs/KEY_NAMING.md` for the full key reference.)
 
 All components are on-chain public data — any observer can compute the key for any position. This is intentional: liquidators and keepers need to look up positions without on-chain enumeration. It does not constitute a vulnerability because:
 
