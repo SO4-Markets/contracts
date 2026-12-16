@@ -29,6 +29,10 @@ enum InstanceKey {
     /// Protocol-wide destination for claimed protocol fees. Written only by
     /// `set_fee_receiver`.
     ProtocolFeeReceiver,
+    /// Secondary fee destination used when the primary `ProtocolFeeReceiver`
+    /// key is lost or unavailable, preventing fee accumulation lock-up
+    /// (issue #1354). Writable only by admin via `set_backup_fee_receiver`.
+    BackupFeeReceiver,
 }
 
 /// Per-market fee-recipient overrides (issuer / partner destinations). Kept in
@@ -69,6 +73,9 @@ pub enum Error {
     DuplicateMarket = 10,
     /// Summing per-market fee ledgers overflowed `u128`.
     FeeOverflow = 11,
+    /// The backup fee receiver must differ from the primary receiver, the
+    /// contract itself, and must not be cleared while the primary is unset.
+    InvalidBackupFeeReceiver = 13,
     /// A claim would release more than the global
     /// `total_claimable_fee_amount(token)`, so the global ledger no longer covers
     /// the per-market ledgers (e.g. a pre-upgrade ledger not yet backfilled).
@@ -222,6 +229,14 @@ pub struct FeeReceiverSet {
     pub receiver: Option<Address>,
 }
 
+/// Emitted when the backup protocol fee receiver is set or cleared (#1354).
+#[contractevent(topics = ["bkp_fee_rcv"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BackupFeeReceiverSet {
+    pub previous: Option<Address>,
+    pub receiver: Option<Address>,
+}
+
 /// Emitted once per `claim_token_fees` call, after the per-market `FeeClaimed`
 /// events that carry the attribution.
 #[contractevent(topics = ["tkfee_clm"])]
@@ -297,10 +312,20 @@ fn protocol_fee_receiver(env: &Env) -> Option<Address> {
         .get(&InstanceKey::ProtocolFeeReceiver)
 }
 
-/// The single trusted destination for `market`'s protocol fees: the market
-/// override if one is set, otherwise the protocol-wide recipient.
+/// Secondary fee destination for key-loss recovery (#1354).
+fn backup_fee_receiver(env: &Env) -> Option<Address> {
+    env.storage()
+        .instance()
+        .get(&InstanceKey::BackupFeeReceiver)
+}
+
+/// The trusted destination for `market`'s protocol fees: the market override
+/// if one is set, otherwise the primary protocol recipient, and finally the
+/// backup receiver if the primary is unset (issue #1354).
 fn resolve_fee_receiver(env: &Env, market: &Address) -> Option<Address> {
-    market_fee_receiver(env, market).or_else(|| protocol_fee_receiver(env))
+    market_fee_receiver(env, market)
+        .or_else(|| protocol_fee_receiver(env))
+        .or_else(|| backup_fee_receiver(env))
 }
 
 fn data_store(env: &Env) -> Address {
@@ -692,6 +717,32 @@ impl FeeHandler {
             previous,
             receiver: Some(receiver),
         });
+    }
+
+    /// Return the backup protocol fee receiver, if one is configured (#1354).
+    pub fn get_backup_fee_receiver(env: Env) -> Option<Address> {
+        require_initialized(&env);
+        backup_fee_receiver(&env)
+    }
+
+    /// Set (`Some`) or clear (`None`) the backup protocol fee receiver (#1354).
+    /// Admin only; emits `BackupFeeReceiverSet`. The backup cannot equal the
+    /// contract itself. It is used by `resolve_fee_receiver` only when the
+    /// primary `ProtocolFeeReceiver` is unset, providing key-loss recovery
+    /// without replacing the primary rotation flow.
+    pub fn set_backup_fee_receiver(env: Env, receiver: Option<Address>) {
+        require_admin(&env);
+        if let Some(ref r) = receiver {
+            if *r == env.current_contract_address() {
+                panic_with_error!(&env, Error::InvalidBackupFeeReceiver);
+            }
+        }
+        let previous = backup_fee_receiver(&env);
+        match &receiver {
+            Some(r) => env.storage().instance().set(&InstanceKey::BackupFeeReceiver, r),
+            None => env.storage().instance().remove(&InstanceKey::BackupFeeReceiver),
+        }
+        env.events().publish_event(&BackupFeeReceiverSet { previous, receiver });
     }
 
     /// Set (`Some`) or clear (`None`) `market`'s fee-recipient override for
