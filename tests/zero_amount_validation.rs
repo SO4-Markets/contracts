@@ -1,8 +1,20 @@
-//! Integration tests for issue #269: zero-amount validation on order, deposit, and withdrawal creation.
+//! Zero-amount validation tests for all public entry points that accept an amount
+//! field (#269, #1358).
 //!
-//! Verifies that create_order with size_delta_usd = 0 on a position order type
-//! produces a typed Error::ZeroSizeDelta rather than a panic, and that the
-//! deposit and withdrawal handlers similarly reject zero-amount inputs.
+//! ## Coverage matrix
+//!
+//! | Entry point                       | Test function                                  | Expected outcome            |
+//! |-----------------------------------|------------------------------------------------|-----------------------------|
+//! | `create_order` MarketIncrease     | `market_increase_with_zero_size_reverts`       | ZeroSizeDelta               |
+//! | `create_order` LimitIncrease      | `limit_increase_with_zero_size_reverts`        | ZeroSizeDelta               |
+//! | `create_order` MarketDecrease     | `market_decrease_with_zero_size_reverts`       | ZeroSizeDelta               |
+//! | `create_order` LimitDecrease      | `limit_decrease_with_zero_size_reverts`        | ZeroSizeDelta               |
+//! | `create_order` StopLossDecrease   | `stop_loss_decrease_with_zero_size_reverts`    | ZeroSizeDelta               |
+//! | `create_order` MarketSwap         | `swap_order_with_zero_size_succeeds`           | allowed (size unused)       |
+//! | `create_order` LimitSwap          | `limit_swap_with_zero_collateral_reverts`      | error (zero collateral)     |
+//! | `create_deposit`                  | `deposit_with_zero_amounts_reverts`            | ZeroDeposit                 |
+//! | `create_deposit`                  | `deposit_with_zero_long_only_reverts`          | ZeroDeposit                 |
+//! | `create_withdrawal`               | `withdrawal_with_zero_amount_reverts`          | ZeroWithdrawal              |
 
 #![cfg(test)]
 
