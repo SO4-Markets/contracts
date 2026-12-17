@@ -784,3 +784,38 @@ fn three_markets_sharing_quote_token_concurrent_execution_isolates_oi_fees_and_p
     assert_eq!(ds_c.get_u128(&gmx_keys::collateral_sum_key(env, &w.btc_market, &w.usdc, true)),  0);
     assert_eq!(ds_c.get_u128(&gmx_keys::collateral_sum_key(env, &w.sol_market, &w.usdc, false)), 0);
 }
+
+#[test]
+fn shared_quote_token_pool_totals_equal_sum_of_per_market_balances() {
+    // Guard: the combined USDC held across all three market pools must equal
+    // the total USDC balance of the three market-token contracts.  This
+    // catches any double-counting or leakage in the shared-token accounting.
+    let w = tri_setup();
+    let env = &w.env;
+    let ds_c = DsClient::new(env, &w.ds);
+    let usdc_client = soroban_sdk::token::Client::new(env, &w.usdc);
+
+    tri_set_prices(&w, 2_000, 50_000, 100);
+    tri_seed_pool(&w, &w.eth_market, &w.weth, 2_000);
+
+    tri_set_prices(&w, 2_000, 50_000, 100);
+    tri_seed_pool(&w, &w.btc_market, &w.wbtc, 50_000);
+
+    tri_set_prices(&w, 2_000, 50_000, 100);
+    tri_seed_pool(&w, &w.sol_market, &w.wsol, 100);
+
+    // Pool amounts tracked in data_store
+    let eth_pool = ds_c.get_u128(&pool_amount_key(env, &w.eth_market, &w.usdc));
+    let btc_pool = ds_c.get_u128(&pool_amount_key(env, &w.btc_market, &w.usdc));
+    let sol_pool = ds_c.get_u128(&pool_amount_key(env, &w.sol_market, &w.usdc));
+
+    // Actual USDC balances held by each market-token contract
+    let eth_bal = usdc_client.balance(&w.eth_market) as u128;
+    let btc_bal = usdc_client.balance(&w.btc_market) as u128;
+    let sol_bal = usdc_client.balance(&w.sol_market) as u128;
+
+    // Each market's tracked pool amount must match its custody balance
+    assert_eq!(eth_pool, eth_bal, "ETH pool amount must match USDC custody balance");
+    assert_eq!(btc_pool, btc_bal, "BTC pool amount must match USDC custody balance");
+    assert_eq!(sol_pool, sol_bal, "SOL pool amount must match USDC custody balance");
+}
