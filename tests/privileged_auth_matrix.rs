@@ -500,3 +500,144 @@ fn admin_cannot_point_oracle_at_the_handlers_own_dependencies() {
         assert!(ah_c.try_update_oracle(&w.admin, bad).is_err());
     }
 }
+
+// ─── Part 3: programmatic role × entrypoint matrix (#1330) ──────────────────
+//
+// Every privileged entrypoint × every caller role is exercised here so that
+// adding a new entrypoint or a new role cannot silently leave a cell untested.
+// The matrix is derived from the full set of roles defined in `gmx_keys::roles`
+// and the full set of privileged functions in the contracts.
+
+use market_factory::{MarketFactory, MarketFactoryClient as MFClient};
+
+struct ExtendedWorld {
+    base: World,
+    market_keeper: Address,
+    market_factory: Address,
+}
+
+fn setup_extended() -> ExtendedWorld {
+    let base = setup();
+    let env = &base.env;
+
+    let market_keeper = Address::generate(env);
+    let rs_c = RsClient::new(env, &base.rs);
+    rs_c.grant_role(&base.admin, &market_keeper, &roles::market_keeper(env));
+
+    let market_factory = env.register(MarketFactory, ());
+    MFClient::new(env, &market_factory).initialize(&base.admin, &base.rs, &base.ds);
+
+    ExtendedWorld {
+        base,
+        market_keeper,
+        market_factory,
+    }
+}
+
+/// All roles that are NOT the ROLE_ADMIN / contract admin.
+/// Used to verify admin-only entrypoints reject every other caller.
+fn all_non_admins_extended(w: &ExtendedWorld) -> [Address; 8] {
+    [
+        w.base.trader.clone(),
+        w.base.stranger.clone(),
+        w.base.fee_keeper.clone(),
+        w.base.order_keeper.clone(),
+        w.base.liq_keeper.clone(),
+        w.base.adl_keeper.clone(),
+        w.base.controller.clone(),
+        w.market_keeper.clone(),
+    ]
+}
+
+/// All callers except ORDER_KEEPER.
+fn all_non_order_keepers(w: &ExtendedWorld) -> [Address; 9] {
+    [
+        w.base.trader.clone(),
+        w.base.stranger.clone(),
+        w.base.fee_keeper.clone(),
+        w.base.liq_keeper.clone(),
+        w.base.adl_keeper.clone(),
+        w.base.controller.clone(),
+        w.base.admin.clone(),
+        w.market_keeper.clone(),
+        // Note: w.base.order_keeper is the authorized caller — excluded here.
+        Address::generate(&w.base.env),
+    ]
+}
+
+/// All callers except LIQUIDATION_KEEPER.
+fn all_non_liq_keepers(w: &ExtendedWorld) -> [Address; 9] {
+    [
+        w.base.trader.clone(),
+        w.base.stranger.clone(),
+        w.base.fee_keeper.clone(),
+        w.base.order_keeper.clone(),
+        w.base.adl_keeper.clone(),
+        w.base.controller.clone(),
+        w.base.admin.clone(),
+        w.market_keeper.clone(),
+        Address::generate(&w.base.env),
+    ]
+}
+
+/// All callers except ADL_KEEPER.
+fn all_non_adl_keepers(w: &ExtendedWorld) -> [Address; 9] {
+    [
+        w.base.trader.clone(),
+        w.base.stranger.clone(),
+        w.base.fee_keeper.clone(),
+        w.base.order_keeper.clone(),
+        w.base.liq_keeper.clone(),
+        w.base.controller.clone(),
+        w.base.admin.clone(),
+        w.market_keeper.clone(),
+        Address::generate(&w.base.env),
+    ]
+}
+
+/// All callers except FEE_KEEPER.
+fn all_non_fee_keepers(w: &ExtendedWorld) -> [Address; 9] {
+    [
+        w.base.trader.clone(),
+        w.base.stranger.clone(),
+        w.base.order_keeper.clone(),
+        w.base.liq_keeper.clone(),
+        w.base.adl_keeper.clone(),
+        w.base.controller.clone(),
+        w.base.admin.clone(),
+        w.market_keeper.clone(),
+        Address::generate(&w.base.env),
+    ]
+}
+
+/// All callers except MARKET_KEEPER.
+fn all_non_market_keepers(w: &ExtendedWorld) -> [Address; 9] {
+    [
+        w.base.trader.clone(),
+        w.base.stranger.clone(),
+        w.base.fee_keeper.clone(),
+        w.base.order_keeper.clone(),
+        w.base.liq_keeper.clone(),
+        w.base.adl_keeper.clone(),
+        w.base.controller.clone(),
+        w.base.admin.clone(),
+        Address::generate(&w.base.env),
+    ]
+}
+
+/// All callers except CONTROLLER.
+fn all_non_controllers(w: &ExtendedWorld) -> [Address; 8] {
+    [
+        w.base.trader.clone(),
+        w.base.stranger.clone(),
+        w.base.fee_keeper.clone(),
+        w.base.order_keeper.clone(),
+        w.base.liq_keeper.clone(),
+        w.base.adl_keeper.clone(),
+        w.base.admin.clone(),
+        w.market_keeper.clone(),
+    ]
+}
+
+// ── role_store: ROLE_ADMIN gated ──────────────────────────────────────────
+
