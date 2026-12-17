@@ -53,6 +53,10 @@ pub enum Error {
     /// MAX_CIRCUIT_BREAKER_FACTOR_BPS (issue #760) — an unbounded threshold
     /// silently disables the price circuit breaker for the market.
     CircuitBreakerFactorTooHigh = 11,
+    /// rotate_signer called with a pubkey already registered at a different
+    /// keeper index (issue #1345) — duplicate pubkeys allow one private key
+    /// to masquerade as multiple keepers.
+    DuplicateKeeperPubkey = 12,
 }
 
 // ─── Storage keys ─────────────────────────────────────────────────────────────
@@ -64,6 +68,9 @@ enum InstanceKey {
     RoleStore,
     DataStore,
     NetworkPassphrase,
+    /// Set of pubkeys currently assigned to a keeper index (issue #1345).
+    /// Stored as a Vec so rotate_signer can reject duplicate registrations.
+    RegisteredPubkeys,
 }
 
 #[contracttype]
@@ -512,8 +519,38 @@ impl Oracle {
             .get(&InstanceKey::DataStore)
             .unwrap_or_else(|| panic_with_error!(&env, Error::NotInitialized));
 
+        // #1345 — reject if new_pubkey is already registered at a different index.
+        let registered: Vec<BytesN<32>> = env
+            .storage()
+            .instance()
+            .get(&InstanceKey::RegisteredPubkeys)
+            .unwrap_or_else(|| Vec::new(&env));
+        for existing in registered.iter() {
+            if existing == new_pubkey {
+                // Allow re-registering the same pubkey at the same index (idempotent rotate).
+                let key = keeper_pubkey_storage_key(&env, keeper_index);
+                let current = DataStoreClient::new(&env, &data_store).get_bytes32(&key);
+                if current != new_pubkey {
+                    panic_with_error!(&env, Error::DuplicateKeeperPubkey);
+                }
+            }
+        }
+
         let key = keeper_pubkey_storage_key(&env, keeper_index);
         let old_pubkey = DataStoreClient::new(&env, &data_store).get_bytes32(&key);
+
+        // Update the reverse-lookup set: remove old pubkey, add new one.
+        let mut new_registered: Vec<BytesN<32>> = Vec::new(&env);
+        for existing in registered.iter() {
+            if existing != old_pubkey {
+                new_registered.push_back(existing);
+            }
+        }
+        new_registered.push_back(new_pubkey.clone());
+        env.storage()
+            .instance()
+            .set(&InstanceKey::RegisteredPubkeys, &new_registered);
+
         DataStoreClient::new(&env, &data_store).set_bytes32(
             &env.current_contract_address(),
             &key,
