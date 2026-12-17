@@ -8,14 +8,18 @@
 //!     - fee_handler::claim_fees without FEE_KEEPER → revert
 //!     - data_store::set_u128 called directly without CONTROLLER → revert
 //!     - role_store::grant_role called by non-admin → revert
-//!   
+//!
 //!   Authorized Calls (must succeed after role grant):
 //!     - Grant ORDER_KEEPER to keeper account
 //!     - execute_order by that account → succeeds
-//!   
+//!
 //!   Role Revocation:
 //!     - Revoke ORDER_KEEPER
 //!     - execute_order → reverts again
+//!
+//!   In-flight atomicity (#1342):
+//!     - Create order → revoke role → execute fails → order still intact in storage
+//!     - Re-grant role → execute now succeeds
 
 #![cfg(test)]
 
@@ -463,4 +467,136 @@ fn role_revocation_prevents_access() {
         result.is_err(),
         "Execute order after role revocation should fail"
     );
+}
+
+// ── In-flight atomicity: revoked role leaves order intact (#1342) ─────────────
+
+/// Creates an order, revokes the keeper's role, verifies the execute attempt
+/// fails *and* the order is still readable in storage (the failed call did not
+/// partially mutate state).
+#[test]
+fn role_revocation_mid_flight_does_not_corrupt_order() {
+    let w = setup();
+    let rs_c = RsClient::new(&w.env, &w.rs);
+    let oh_c = OHClient::new(&w.env, &w.ord_handler);
+    let ds_c = DsClient::new(&w.env, &w.ds);
+    let oracle_c = OClient::new(&w.env, &w.oracle);
+
+    rs_c.grant_role(&w.admin, &w.keeper, &roles::order_keeper(&w.env));
+
+    oracle_c.set_prices_simple(
+        &w.admin,
+        &soroban_sdk::Vec::from_array(
+            &w.env,
+            [TokenPrice { token: w.index_tk.clone(), min: 2000 * ONE_USD, max: 2000 * ONE_USD }],
+        ),
+    );
+    oracle_c.set_prices_simple(
+        &w.admin,
+        &soroban_sdk::Vec::from_array(
+            &w.env,
+            [TokenPrice { token: w.long_tk.clone(), min: ONE_USD, max: ONE_USD }],
+        ),
+    );
+
+    StellarAssetClient::new(&w.env, &w.long_tk)
+        .transfer(&w.unauthorized_user, &w.ord_vault, &(100 * ONE_TOKEN));
+
+    let order_key = oh_c.create_order(
+        &w.unauthorized_user,
+        &CreateOrderParams {
+            receiver: w.unauthorized_user.clone(),
+            market: w.market_tk.clone(),
+            initial_collateral_token: w.long_tk.clone(),
+            swap_path: soroban_sdk::Vec::new(&w.env),
+            size_delta_usd: 1000 * ONE_USD,
+            collateral_delta_amount: 100 * ONE_TOKEN,
+            trigger_price: 0,
+            acceptable_price: 2100 * ONE_USD,
+            execution_fee: 0,
+            min_output_amount: 0,
+            order_type: OrderType::MarketIncrease,
+            is_long: true,
+            expiry_ledger: None,
+            on_behalf_of: None,
+        },
+    );
+
+    // Snapshot: order exists before revocation
+    let order_before = ds_c.get_order(&order_key);
+    assert!(order_before.is_some(), "order must exist before revocation");
+
+    // Revoke role — simulates role change while operation is in-flight
+    rs_c.revoke_role(&w.admin, &w.keeper, &roles::order_keeper(&w.env));
+
+    // Execute must fail atomically — no partial state mutation allowed
+    let result = oh_c.try_execute_order(&w.keeper, &order_key);
+    assert!(result.is_err(), "execute with revoked role must fail");
+
+    // Order must still be intact in storage — the failed call changed nothing
+    let order_after = ds_c.get_order(&order_key);
+    assert!(order_after.is_some(), "order must still exist after failed execute");
+    let before = order_before.unwrap();
+    let after = order_after.unwrap();
+    assert_eq!(before.size_delta_usd, after.size_delta_usd, "order size_delta_usd must be unchanged");
+    assert_eq!(before.account, after.account, "order account must be unchanged");
+    assert_eq!(before.order_type, after.order_type, "order type must be unchanged");
+}
+
+/// After revoking and re-granting a role, the in-flight order can be executed
+/// successfully — confirming the grant/revoke cycle does not leave stale state.
+#[test]
+fn role_regrant_after_revocation_restores_execute_access() {
+    let w = setup();
+    let rs_c = RsClient::new(&w.env, &w.rs);
+    let oh_c = OHClient::new(&w.env, &w.ord_handler);
+    let oracle_c = OClient::new(&w.env, &w.oracle);
+
+    rs_c.grant_role(&w.admin, &w.keeper, &roles::order_keeper(&w.env));
+
+    oracle_c.set_prices_simple(
+        &w.admin,
+        &soroban_sdk::Vec::from_array(
+            &w.env,
+            [TokenPrice { token: w.index_tk.clone(), min: 2000 * ONE_USD, max: 2000 * ONE_USD }],
+        ),
+    );
+    oracle_c.set_prices_simple(
+        &w.admin,
+        &soroban_sdk::Vec::from_array(
+            &w.env,
+            [TokenPrice { token: w.long_tk.clone(), min: ONE_USD, max: ONE_USD }],
+        ),
+    );
+
+    StellarAssetClient::new(&w.env, &w.long_tk)
+        .transfer(&w.unauthorized_user, &w.ord_vault, &(100 * ONE_TOKEN));
+
+    let order_key = oh_c.create_order(
+        &w.unauthorized_user,
+        &CreateOrderParams {
+            receiver: w.unauthorized_user.clone(),
+            market: w.market_tk.clone(),
+            initial_collateral_token: w.long_tk.clone(),
+            swap_path: soroban_sdk::Vec::new(&w.env),
+            size_delta_usd: 1000 * ONE_USD,
+            collateral_delta_amount: 100 * ONE_TOKEN,
+            trigger_price: 0,
+            acceptable_price: 2100 * ONE_USD,
+            execution_fee: 0,
+            min_output_amount: 0,
+            order_type: OrderType::MarketIncrease,
+            is_long: true,
+            expiry_ledger: None,
+            on_behalf_of: None,
+        },
+    );
+
+    // Revoke, then immediately re-grant
+    rs_c.revoke_role(&w.admin, &w.keeper, &roles::order_keeper(&w.env));
+    rs_c.grant_role(&w.admin, &w.keeper, &roles::order_keeper(&w.env));
+
+    // Execute must succeed after re-grant
+    let result = oh_c.try_execute_order(&w.keeper, &order_key);
+    assert!(result.is_ok(), "execute must succeed after role re-grant");
 }
