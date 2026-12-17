@@ -18,6 +18,13 @@ use soroban_sdk::{
 /// call, so a token-level view or sweep never iterates without bound.
 pub const MAX_TOKEN_FEE_MARKETS: u32 = 20;
 
+/// Maximum UI fee factor a receiver may be assigned (issue #1327).
+///
+/// Set to 5% of `FLOAT_PRECISION` (= 5 × 10^28).  Any UI fee above 5%
+/// would extract excessive value from traders and is rejected by
+/// `set_ui_fee_factor` with `InvalidAmount`.
+pub const MAX_UI_FEE_FACTOR: u128 = (gmx_math::FLOAT_PRECISION as u128) * 5 / 100;
+
 // ─── Storage keys ─────────────────────────────────────────────────────────────
 
 #[contracttype]
@@ -1024,8 +1031,9 @@ impl FeeHandler {
 
     /// Set the UI fee factor for a given receiver. Only the stored admin may call.
     ///
-    /// `factor` must be ≤ FLOAT_PRECISION (10^30, i.e. 100%). A factor above this
-    /// is nonsensical (> 100% fee) and is rejected with `InvalidAmount`.
+    /// `factor` must be ≤ `MAX_UI_FEE_FACTOR` (5% of FLOAT_PRECISION, issue #1327).
+    /// A factor above this cap could extract excessive value from traders and
+    /// is rejected with `InvalidAmount`.
     pub fn set_ui_fee_factor(env: Env, ui_receiver: Address, factor: u128) {
         let admin: Address = env
             .storage()
@@ -1033,7 +1041,7 @@ impl FeeHandler {
             .get(&InstanceKey::Admin)
             .unwrap_or_else(|| panic_with_error!(&env, Error::NotInitialized));
         admin.require_auth();
-        if factor > FLOAT_PRECISION as u128 {
+        if factor > MAX_UI_FEE_FACTOR {
             panic_with_error!(&env, Error::InvalidAmount);
         }
         let data_store: Address = env
@@ -2391,13 +2399,38 @@ mod tests {
         FeeHandlerClient::new(&env, &handler).set_ui_fee_factor(&ui_recv, &100u128);
     }
 
-    /// A factor above FLOAT_PRECISION (> 100%) must revert with InvalidAmount.
+    /// A factor at exactly MAX_UI_FEE_FACTOR (5%) must be accepted.
     #[test]
-    #[should_panic]
-    fn set_ui_fee_factor_exceeds_bound_reverts() {
+    fn set_ui_fee_factor_at_max_cap_succeeds() {
         let w = setup();
         let ui_recv = Address::generate(&w.env);
-        let too_large: u128 = gmx_math::FLOAT_PRECISION as u128 + 1;
+        let fh = FeeHandlerClient::new(&w.env, &w.handler);
+        fh.set_ui_fee_factor(&ui_recv, &MAX_UI_FEE_FACTOR);
+        assert_eq!(
+            fh.get_ui_fee_factor(&ui_recv),
+            MAX_UI_FEE_FACTOR,
+            "factor at the cap must be stored correctly"
+        );
+    }
+
+    /// A factor one unit above MAX_UI_FEE_FACTOR must revert with InvalidAmount.
+    #[test]
+    #[should_panic(expected = "Error(Contract, #5)")]
+    fn set_ui_fee_factor_one_above_cap_reverts() {
+        let w = setup();
+        let ui_recv = Address::generate(&w.env);
+        FeeHandlerClient::new(&w.env, &w.handler)
+            .set_ui_fee_factor(&ui_recv, &(MAX_UI_FEE_FACTOR + 1));
+    }
+
+    /// A factor of 100% (FLOAT_PRECISION) — previously the only bound — must
+    /// now also revert because it exceeds MAX_UI_FEE_FACTOR.
+    #[test]
+    #[should_panic(expected = "Error(Contract, #5)")]
+    fn set_ui_fee_factor_full_precision_reverts() {
+        let w = setup();
+        let ui_recv = Address::generate(&w.env);
+        let too_large: u128 = gmx_math::FLOAT_PRECISION as u128;
         FeeHandlerClient::new(&w.env, &w.handler).set_ui_fee_factor(&ui_recv, &too_large);
     }
 
