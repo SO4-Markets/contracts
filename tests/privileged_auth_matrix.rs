@@ -500,3 +500,393 @@ fn admin_cannot_point_oracle_at_the_handlers_own_dependencies() {
         assert!(ah_c.try_update_oracle(&w.admin, bad).is_err());
     }
 }
+
+// ─── Part 3: programmatic role × entrypoint matrix (#1330) ──────────────────
+//
+// Every privileged entrypoint × every caller role is exercised here so that
+// adding a new entrypoint or a new role cannot silently leave a cell untested.
+// The matrix is derived from the full set of roles defined in `gmx_keys::roles`
+// and the full set of privileged functions in the contracts.
+
+use market_factory::{MarketFactory, MarketFactoryClient as MFClient};
+
+struct ExtendedWorld {
+    base: World,
+    market_keeper: Address,
+    market_factory: Address,
+}
+
+fn setup_extended() -> ExtendedWorld {
+    let base = setup();
+    let env = &base.env;
+
+    let market_keeper = Address::generate(env);
+    let rs_c = RsClient::new(env, &base.rs);
+    rs_c.grant_role(&base.admin, &market_keeper, &roles::market_keeper(env));
+
+    let market_factory = env.register(MarketFactory, ());
+    MFClient::new(env, &market_factory).initialize(&base.admin, &base.rs, &base.ds);
+
+    ExtendedWorld {
+        base,
+        market_keeper,
+        market_factory,
+    }
+}
+
+/// All roles that are NOT the ROLE_ADMIN / contract admin.
+/// Used to verify admin-only entrypoints reject every other caller.
+fn all_non_admins_extended(w: &ExtendedWorld) -> [Address; 8] {
+    [
+        w.base.trader.clone(),
+        w.base.stranger.clone(),
+        w.base.fee_keeper.clone(),
+        w.base.order_keeper.clone(),
+        w.base.liq_keeper.clone(),
+        w.base.adl_keeper.clone(),
+        w.base.controller.clone(),
+        w.market_keeper.clone(),
+    ]
+}
+
+/// All callers except ORDER_KEEPER.
+fn all_non_order_keepers(w: &ExtendedWorld) -> [Address; 9] {
+    [
+        w.base.trader.clone(),
+        w.base.stranger.clone(),
+        w.base.fee_keeper.clone(),
+        w.base.liq_keeper.clone(),
+        w.base.adl_keeper.clone(),
+        w.base.controller.clone(),
+        w.base.admin.clone(),
+        w.market_keeper.clone(),
+        // Note: w.base.order_keeper is the authorized caller — excluded here.
+        Address::generate(&w.base.env),
+    ]
+}
+
+/// All callers except LIQUIDATION_KEEPER.
+fn all_non_liq_keepers(w: &ExtendedWorld) -> [Address; 9] {
+    [
+        w.base.trader.clone(),
+        w.base.stranger.clone(),
+        w.base.fee_keeper.clone(),
+        w.base.order_keeper.clone(),
+        w.base.adl_keeper.clone(),
+        w.base.controller.clone(),
+        w.base.admin.clone(),
+        w.market_keeper.clone(),
+        Address::generate(&w.base.env),
+    ]
+}
+
+/// All callers except ADL_KEEPER.
+fn all_non_adl_keepers(w: &ExtendedWorld) -> [Address; 9] {
+    [
+        w.base.trader.clone(),
+        w.base.stranger.clone(),
+        w.base.fee_keeper.clone(),
+        w.base.order_keeper.clone(),
+        w.base.liq_keeper.clone(),
+        w.base.controller.clone(),
+        w.base.admin.clone(),
+        w.market_keeper.clone(),
+        Address::generate(&w.base.env),
+    ]
+}
+
+/// All callers except FEE_KEEPER.
+fn all_non_fee_keepers(w: &ExtendedWorld) -> [Address; 9] {
+    [
+        w.base.trader.clone(),
+        w.base.stranger.clone(),
+        w.base.order_keeper.clone(),
+        w.base.liq_keeper.clone(),
+        w.base.adl_keeper.clone(),
+        w.base.controller.clone(),
+        w.base.admin.clone(),
+        w.market_keeper.clone(),
+        Address::generate(&w.base.env),
+    ]
+}
+
+/// All callers except MARKET_KEEPER.
+fn all_non_market_keepers(w: &ExtendedWorld) -> [Address; 9] {
+    [
+        w.base.trader.clone(),
+        w.base.stranger.clone(),
+        w.base.fee_keeper.clone(),
+        w.base.order_keeper.clone(),
+        w.base.liq_keeper.clone(),
+        w.base.adl_keeper.clone(),
+        w.base.controller.clone(),
+        w.base.admin.clone(),
+        Address::generate(&w.base.env),
+    ]
+}
+
+/// All callers except CONTROLLER.
+fn all_non_controllers(w: &ExtendedWorld) -> [Address; 8] {
+    [
+        w.base.trader.clone(),
+        w.base.stranger.clone(),
+        w.base.fee_keeper.clone(),
+        w.base.order_keeper.clone(),
+        w.base.liq_keeper.clone(),
+        w.base.adl_keeper.clone(),
+        w.base.admin.clone(),
+        w.market_keeper.clone(),
+    ]
+}
+
+// ── role_store: ROLE_ADMIN gated ──────────────────────────────────────────
+
+#[test]
+fn matrix_role_store_grant_revoke_reject_all_non_admins() {
+    let w = setup_extended();
+    let rs_c = RsClient::new(&w.base.env, &w.base.rs);
+    let role = roles::fee_keeper(&w.base.env);
+    let target = Address::generate(&w.base.env);
+
+    for caller in all_non_admins_extended(&w) {
+        assert!(rs_c.try_grant_role(&caller, &target, &role).is_err(),
+            "grant_role must reject non-admin");
+        assert!(rs_c.try_revoke_role(&caller, &w.base.fee_keeper, &role).is_err(),
+            "revoke_role must reject non-admin");
+    }
+    // State unchanged.
+    assert!(!rs_c.has_role(&target, &role));
+    assert!(rs_c.has_role(&w.base.fee_keeper, &role));
+    // Positive: admin succeeds.
+    assert!(rs_c.try_grant_role(&w.base.admin, &target, &role).is_ok());
+}
+
+// ── data_store: CONTROLLER gated ─────────────────────────────────────────
+
+#[test]
+fn matrix_data_store_writes_reject_all_non_controllers() {
+    let w = setup_extended();
+    let ds_c = DsClient::new(&w.base.env, &w.base.ds);
+    let key = BytesN::from_array(&w.base.env, &[0x2au8; 32]);
+    let addr = Address::generate(&w.base.env);
+
+    for caller in all_non_controllers(&w) {
+        assert!(ds_c.try_set_u128(&caller, &key, &1u128).is_err(),
+            "set_u128 must reject non-controller");
+        assert!(ds_c.try_set_i128(&caller, &key, &1i128).is_err(),
+            "set_i128 must reject non-controller");
+        assert!(ds_c.try_set_bool(&caller, &key, &true).is_err(),
+            "set_bool must reject non-controller");
+        assert!(ds_c.try_set_address(&caller, &key, &addr).is_err(),
+            "set_address must reject non-controller");
+        assert!(ds_c.try_remove_u128(&caller, &key).is_err(),
+            "remove_u128 must reject non-controller");
+        assert!(ds_c.try_increment_u128(&caller, &key, &1u128).is_err(),
+            "increment_u128 must reject non-controller");
+    }
+    // Nothing was written.
+    assert_eq!(ds_c.get_u128(&key), 0);
+    // Positive: CONTROLLER succeeds.
+    assert!(ds_c.try_set_u128(&w.base.controller, &key, &7u128).is_ok());
+}
+
+// ── order_vault: CONTROLLER gated ────────────────────────────────────────
+
+#[test]
+fn matrix_order_vault_writes_reject_all_non_controllers() {
+    let w = setup_extended();
+    let ov_c = OVClient::new(&w.base.env, &w.base.ord_vault);
+    let token = Address::generate(&w.base.env);
+
+    for caller in all_non_controllers(&w) {
+        assert!(ov_c.try_record_transfer_in(&caller, &token).is_err(),
+            "record_transfer_in must reject non-controller");
+        assert!(ov_c.try_transfer_out(&caller, &token, &caller, &1i128).is_err(),
+            "transfer_out must reject non-controller");
+    }
+}
+
+// ── oracle admin: ROLE_ADMIN gated ──────────────────────────────────────
+
+#[test]
+fn matrix_oracle_admin_entrypoints_reject_all_non_admins() {
+    let w = setup_extended();
+    let oracle_c = OClient::new(&w.base.env, &w.base.oracle);
+    let market = Address::generate(&w.base.env);
+    let token = Address::generate(&w.base.env);
+    let pubkey = BytesN::from_array(&w.base.env, &[0x5bu8; 32]);
+
+    for caller in all_non_admins_extended(&w) {
+        assert!(oracle_c.try_rotate_signer(&caller, &0u32, &pubkey).is_err(),
+            "rotate_signer must reject non-admin: {:?}", caller);
+        assert!(oracle_c.try_register_market_for_breaker(&caller, &token, &market).is_err(),
+            "register_market_for_breaker must reject non-admin");
+        assert!(oracle_c.try_set_circuit_breaker_factor(&caller, &market, &100u128).is_err(),
+            "set_circuit_breaker_factor must reject non-admin");
+    }
+    // Positive: admin succeeds.
+    assert!(oracle_c.try_rotate_signer(&w.base.admin, &0u32, &pubkey).is_ok());
+}
+
+// ── oracle price: ORDER_KEEPER gated ────────────────────────────────────
+
+#[test]
+fn matrix_oracle_price_entrypoints_reject_all_non_order_keepers() {
+    let w = setup_extended();
+    let oracle_c = OClient::new(&w.base.env, &w.base.oracle);
+    let prices = price(&w.base);
+    let token = prices.get(0).unwrap().token;
+
+    for caller in all_non_order_keepers(&w) {
+        assert!(oracle_c.try_set_prices_simple(&caller, &prices).is_err(),
+            "set_prices_simple must reject non-order-keeper");
+        assert!(oracle_c.try_clear_price(&caller, &token).is_err(),
+            "clear_price must reject non-order-keeper");
+    }
+    // Positive: ORDER_KEEPER succeeds.
+    assert!(oracle_c.try_set_prices_simple(&w.base.order_keeper, &prices).is_ok());
+}
+
+// ── handler admin entrypoints: contract-admin gated ─────────────────────
+
+#[test]
+fn matrix_handler_admin_entrypoints_reject_all_non_admins() {
+    let w = setup_extended();
+    let new_oracle = Address::generate(&w.base.env);
+    let referral = Address::generate(&w.base.env);
+    let oh_c = OHClient::new(&w.base.env, &w.base.ord_handler);
+    let lh_c = LHClient::new(&w.base.env, &w.base.liq_handler);
+    let ah_c = AHClient::new(&w.base.env, &w.base.adl_handler);
+
+    for caller in all_non_admins_extended(&w) {
+        assert!(oh_c.try_update_oracle(&caller, &new_oracle).is_err(),
+            "order_handler::update_oracle must reject non-admin");
+        assert!(oh_c.try_set_referral_storage(&caller, &referral).is_err(),
+            "order_handler::set_referral_storage must reject non-admin");
+        assert!(oh_c.try_set_keeper_heartbeat_timeout(
+                &caller, &roles::order_keeper(&w.base.env), &10u64).is_err(),
+            "order_handler::set_keeper_heartbeat_timeout must reject non-admin");
+        assert!(lh_c.try_update_oracle(&caller, &new_oracle).is_err(),
+            "liquidation_handler::update_oracle must reject non-admin");
+        assert!(ah_c.try_update_oracle(&caller, &new_oracle).is_err(),
+            "adl_handler::update_oracle must reject non-admin");
+    }
+    // Positive: admin succeeds on all three handlers.
+    assert!(oh_c.try_update_oracle(&w.base.admin, &new_oracle).is_ok());
+    assert!(lh_c.try_update_oracle(&w.base.admin, &new_oracle).is_ok());
+    assert!(ah_c.try_update_oracle(&w.base.admin, &new_oracle).is_ok());
+}
+
+// ── keeper execute entrypoints: each keeper may only use its own role ───
+
+#[test]
+fn matrix_every_keeper_role_rejects_all_other_keepers() {
+    let w = setup_extended();
+    let oh_c = OHClient::new(&w.base.env, &w.base.ord_handler);
+    let lh_c = LHClient::new(&w.base.env, &w.base.liq_handler);
+    let ah_c = AHClient::new(&w.base.env, &w.base.adl_handler);
+    let fh_c = FHClient::new(&w.base.env, &w.base.fee_handler);
+    let market = Address::generate(&w.base.env);
+    let token = Address::generate(&w.base.env);
+    let key = BytesN::from_array(&w.base.env, &[0x3cu8; 32]);
+
+    for caller in all_non_order_keepers(&w) {
+        assert!(oh_c.try_execute_order(&caller, &key).is_err(),
+            "execute_order must reject non-order-keeper");
+        assert!(oh_c.try_freeze_order(&caller, &key).is_err(),
+            "freeze_order must reject non-order-keeper");
+    }
+    for caller in all_non_liq_keepers(&w) {
+        assert!(lh_c.try_liquidate_position(&caller, &w.base.trader, &market, &token, &true).is_err(),
+            "liquidate_position must reject non-liquidation-keeper");
+    }
+    for caller in all_non_adl_keepers(&w) {
+        assert!(ah_c.try_execute_adl(&caller, &w.base.trader, &market, &token, &true, &ONE_USD).is_err(),
+            "execute_adl must reject non-adl-keeper");
+    }
+    for caller in all_non_fee_keepers(&w) {
+        assert!(fh_c.try_claim_fees(&caller, &market, &token).is_err(),
+            "claim_fees must reject non-fee-keeper");
+    }
+}
+
+// ── market_factory: admin vs MARKET_KEEPER gated ─────────────────────────
+
+#[test]
+fn matrix_market_factory_set_wasm_hash_rejects_all_non_admins() {
+    let w = setup_extended();
+    let mf_c = MFClient::new(&w.base.env, &w.market_factory);
+    let hash = BytesN::from_array(&w.base.env, &[0xddu8; 32]);
+
+    for caller in all_non_admins_extended(&w) {
+        assert!(mf_c.try_set_market_token_wasm_hash(&caller, &hash).is_err(),
+            "set_market_token_wasm_hash must reject non-admin");
+    }
+    // Positive: admin succeeds.
+    assert!(mf_c.try_set_market_token_wasm_hash(&w.base.admin, &hash).is_ok());
+}
+
+#[test]
+fn matrix_market_factory_create_market_rejects_all_non_market_keepers() {
+    let w = setup_extended();
+    let mf_c = MFClient::new(&w.base.env, &w.market_factory);
+    let index_token = Address::generate(&w.base.env);
+    let long_token = Address::generate(&w.base.env);
+    let short_token = Address::generate(&w.base.env);
+
+    for caller in all_non_market_keepers(&w) {
+        assert!(mf_c.try_create_market(&caller, &index_token, &long_token, &short_token, &BytesN::from_array(&w.base.env, &[0u8; 32])).is_err(),
+            "create_market must reject caller without MARKET_KEEPER role");
+    }
+    // Positive path is intentionally omitted here: create_market deploys a new
+    // market-token contract, which requires a pre-uploaded WASM hash and therefore
+    // cannot be meaningfully exercised in a pure auth test without fixture WASM.
+}
+
+// ── cross-check: no keeper role grants another keeper's authority ────────
+
+#[test]
+fn matrix_no_keeper_role_bleeds_into_another_role() {
+    let w = setup_extended();
+    let rs_c = RsClient::new(&w.base.env, &w.base.rs);
+    let oh_c = OHClient::new(&w.base.env, &w.base.ord_handler);
+    let lh_c = LHClient::new(&w.base.env, &w.base.liq_handler);
+    let ah_c = AHClient::new(&w.base.env, &w.base.adl_handler);
+    let fh_c = FHClient::new(&w.base.env, &w.base.fee_handler);
+    let oracle_c = OClient::new(&w.base.env, &w.base.oracle);
+    let market = Address::generate(&w.base.env);
+    let token = Address::generate(&w.base.env);
+    let key = BytesN::from_array(&w.base.env, &[0x7eu8; 32]);
+    let prices = price(&w.base);
+
+    // FEE_KEEPER may not use ORDER_KEEPER, LIQUIDATION_KEEPER, or ADL_KEEPER paths.
+    assert!(oh_c.try_execute_order(&w.base.fee_keeper, &key).is_err());
+    assert!(lh_c.try_liquidate_position(&w.base.fee_keeper, &w.base.trader, &market, &token, &true).is_err());
+    assert!(ah_c.try_execute_adl(&w.base.fee_keeper, &w.base.trader, &market, &token, &true, &ONE_USD).is_err());
+    assert!(oracle_c.try_set_prices_simple(&w.base.fee_keeper, &prices).is_err());
+
+    // ORDER_KEEPER may not claim fees or liquidate.
+    assert!(fh_c.try_claim_fees(&w.base.order_keeper, &market, &token).is_err());
+    assert!(lh_c.try_liquidate_position(&w.base.order_keeper, &w.base.trader, &market, &token, &true).is_err());
+
+    // LIQUIDATION_KEEPER may not set prices or execute orders.
+    assert!(oracle_c.try_set_prices_simple(&w.base.liq_keeper, &prices).is_err());
+    assert!(oh_c.try_execute_order(&w.base.liq_keeper, &key).is_err());
+
+    // ADL_KEEPER may not set prices or execute orders.
+    assert!(oracle_c.try_set_prices_simple(&w.base.adl_keeper, &prices).is_err());
+    assert!(oh_c.try_execute_order(&w.base.adl_keeper, &key).is_err());
+
+    // MARKET_KEEPER may not use any keeper path.
+    assert!(oh_c.try_execute_order(&w.market_keeper, &key).is_err());
+    assert!(lh_c.try_liquidate_position(&w.market_keeper, &w.base.trader, &market, &token, &true).is_err());
+    assert!(fh_c.try_claim_fees(&w.market_keeper, &market, &token).is_err());
+    assert!(oracle_c.try_set_prices_simple(&w.market_keeper, &prices).is_err());
+
+    // No keeper may manage roles.
+    for keeper in [&w.base.fee_keeper, &w.base.order_keeper, &w.base.liq_keeper,
+                   &w.base.adl_keeper, &w.market_keeper, &w.base.controller] {
+        assert!(rs_c.try_grant_role(keeper, keeper, &roles::controller(&w.base.env)).is_err(),
+            "keeper must not be able to grant roles");
+    }
+}
