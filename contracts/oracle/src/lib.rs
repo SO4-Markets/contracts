@@ -1399,6 +1399,62 @@ mod tests {
         );
     }
 
+    /// rotate_signer rejects registering the same pubkey at two different indices (#1345).
+    #[test]
+    #[should_panic(expected = "Error(Contract, #12)")]
+    fn rotate_signer_rejects_duplicate_pubkey_at_different_index() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (admin, _rs, ds, oracle_id) = setup(&env);
+        let client = OracleClient::new(&env, &oracle_id);
+
+        let shared_pubkey = BytesN::from_array(&env, &[0xAA; 32]);
+        // Register the pubkey at index 0 via rotate_signer.
+        register_keeper_pubkey(&env, &ds, &admin, 0, &shared_pubkey);
+        client.rotate_signer(&admin, &0u32, &shared_pubkey);
+
+        // Attempting to register the same pubkey at index 1 must revert with DuplicateKeeperPubkey = 12.
+        client.rotate_signer(&admin, &1u32, &shared_pubkey);
+    }
+
+    /// rotate_signer allows re-registering the same pubkey at the same index (idempotent, #1345).
+    #[test]
+    fn rotate_signer_allows_idempotent_reregistration_at_same_index() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (admin, _rs, ds, oracle_id) = setup(&env);
+        let client = OracleClient::new(&env, &oracle_id);
+
+        let pubkey = BytesN::from_array(&env, &[0xCC; 32]);
+        register_keeper_pubkey(&env, &ds, &admin, 0, &pubkey);
+        client.rotate_signer(&admin, &0u32, &pubkey);
+
+        // Same pubkey at same index — must succeed without panic.
+        client.rotate_signer(&admin, &0u32, &pubkey);
+        assert_eq!(get_keeper_pubkey(&env, &ds, 0), pubkey);
+    }
+
+    /// After rotating a key, the old pubkey slot is freed so it can be used at another index (#1345).
+    #[test]
+    fn rotate_signer_frees_old_pubkey_slot() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (admin, _rs, ds, oracle_id) = setup(&env);
+        let client = OracleClient::new(&env, &oracle_id);
+
+        let pubkey_a = BytesN::from_array(&env, &[0xAA; 32]);
+        let pubkey_b = BytesN::from_array(&env, &[0xBB; 32]);
+
+        // Register A at index 0, then rotate to B.
+        register_keeper_pubkey(&env, &ds, &admin, 0, &pubkey_a);
+        client.rotate_signer(&admin, &0u32, &pubkey_a);
+        client.rotate_signer(&admin, &0u32, &pubkey_b);
+
+        // Now A is free — registering it at index 1 must succeed.
+        client.rotate_signer(&admin, &1u32, &pubkey_a);
+        assert_eq!(get_keeper_pubkey(&env, &ds, 1), pubkey_a);
+    }
+
     /// rotate_signer called by a non-admin must panic with Unauthorized.
     #[test]
     #[should_panic]
