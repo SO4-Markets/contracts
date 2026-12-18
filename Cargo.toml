@@ -13,6 +13,7 @@ members = [
   "libs/decrease_position_utils",
   "libs/clob_settlement_core",
   "libs/clob_model",
+  "libs/clob_client",
   "libs/settlement_invariants",
   "libs/rollback_harness",
   "tests",
@@ -23,6 +24,8 @@ license = "MIT"
 
 [workspace.dependencies]
 soroban-sdk = "25.3.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [profile.release]
 opt-level = "z"
