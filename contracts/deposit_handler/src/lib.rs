@@ -486,6 +486,15 @@ impl DepositHandler {
         };
         let deposit_usd = long_usd + short_usd;
 
+        // Issue #1263: re-validate the minimum deposit USD using the fresh execution-time
+        // prices. The create_deposit check used get_primary_price which may be stale; this
+        // path uses require_price_fresh prices, so it is the authoritative enforcement.
+        let min_deposit_usd =
+            data_store.get_u128(&min_deposit_usd_key(&env, &deposit.market)) as i128;
+        if min_deposit_usd > 0 && deposit_usd < min_deposit_usd {
+            panic_with_error!(&env, Error::BelowMinimumDeposit);
+        }
+
         // Market token price BEFORE adding deposit (use minimize for conservative mint)
         let mt_price = get_market_token_price(
             &env,
