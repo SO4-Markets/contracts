@@ -2316,10 +2316,18 @@ fn resolve_fee_tier(
     let win_key = trader_volume_window_start_key(env, account, market);
 
     let current_ledger: u32 = env.ledger().sequence();
+    // window_start is stored as u128 but only the lower 32 bits are meaningful
+    // (ledger sequence is u32).  Cast before comparison to stay in the same domain.
     let window_start = ds.get_u128(&win_key) as u32;
 
+    // Use wrapping_sub so the expiry check is correct even when the ledger
+    // sequence counter wraps through u32::MAX.  saturating_sub would return 0
+    // whenever current_ledger < window_start (e.g. after a wrap), making the
+    // window appear perpetually unexpired.
+    let window_expired = current_ledger.wrapping_sub(window_start) > WINDOW_LEDGERS;
+
     // Reset window if expired
-    let current_volume = if current_ledger.saturating_sub(window_start) > WINDOW_LEDGERS {
+    let current_volume = if window_expired {
         ds.set_u128(caller, &win_key, &(current_ledger as u128));
         ds.set_u128(caller, &vol_key, &(size_delta_usd as u128));
         size_delta_usd as u128
