@@ -115,6 +115,8 @@ pub enum SettlementError {
 // Addresses issues #957, #958, #959, #960, #961, #962, #963, #964, #965, #967, #981
 
 #![no_std]
+extern crate alloc;
+use alloc::vec::Vec;
 use soroban_sdk::{Address, Env};
 
 // #900: market configuration validation for creation and updates.
