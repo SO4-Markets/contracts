@@ -325,6 +325,7 @@ trait IMarketToken {
 trait IReferralStorage {
     fn get_trader_referrer(env: Env, trader: Address) -> Option<Address>;
     fn increment_referrer_volume(env: Env, caller: Address, referrer: Address, volume_usd: u128);
+    fn get_trader_discount_bps(env: Env, trader: Address) -> u32;
 }
 
 // ─── Position storage key (must match increase/decrease position utils) ───────
@@ -1279,13 +1280,59 @@ impl OrderHandler {
                 let fee_key_pos = position_fee_factor_key(&env, &market.market_token, true);
                 let fee_key_neg = position_fee_factor_key(&env, &market.market_token, false);
                 let ds_client = DataStoreClient::new(&env, &data_store);
-                let original_fees = tier_fee_factor.map(|effective_fee_factor| {
+
+                // Issue #1267: fetch referral discount and fold it into the effective fee
+                // factor before the position executes. The discount is capped at the full
+                // fee (discount_bps is clamped to BPS_DIVISOR) so mul_div_wide can never
+                // yield a discount that exceeds the original fee — preventing a malicious
+                // referral configuration from extracting more than 100% of the fee.
+                let referral_discount_bps: u32 = env
+                    .storage()
+                    .instance()
+                    .get::<_, Address>(&InstanceKey::ReferralStorage)
+                    .map(|addr| {
+                        ReferralStorageClient::new(&env, &addr)
+                            .get_trader_discount_bps(&order.account)
+                    })
+                    .unwrap_or(0);
+
+                let apply_referral_discount = |base_fee: u128| -> u128 {
+                    if referral_discount_bps == 0 || base_fee == 0 {
+                        return base_fee;
+                    }
+                    // Clamp discount_bps to BPS_DIVISOR so the mul_div_wide result
+                    // is always <= base_fee (overflow protection for issue #1267).
+                    let capped_bps = (referral_discount_bps as u128)
+                        .min(gmx_math::BPS_DIVISOR as u128);
+                    let discount = mul_div_wide(
+                        &env,
+                        base_fee as i128,
+                        capped_bps as i128,
+                        gmx_math::BPS_DIVISOR as i128,
+                    );
+                    // Double-cap: discount cannot exceed base_fee (guards against
+                    // any residual rounding that might push it over).
+                    let discount = (discount as u128).min(base_fee);
+                    base_fee - discount
+                };
+
+                let original_fees = {
                     let original_fee_pos = ds_client.get_u128(&fee_key_pos);
                     let original_fee_neg = ds_client.get_u128(&fee_key_neg);
-                    ds_client.set_u128(&handler, &fee_key_pos, &effective_fee_factor);
-                    ds_client.set_u128(&handler, &fee_key_neg, &effective_fee_factor);
-                    (original_fee_pos, original_fee_neg)
-                });
+                    // The effective fee is either the tier override or the market base.
+                    let effective_pos = tier_fee_factor.unwrap_or(original_fee_pos);
+                    let effective_neg = tier_fee_factor.unwrap_or(original_fee_neg);
+                    let discounted_pos = apply_referral_discount(effective_pos);
+                    let discounted_neg = apply_referral_discount(effective_neg);
+                    // Only write if the value would actually change.
+                    if discounted_pos != original_fee_pos || discounted_neg != original_fee_neg {
+                        ds_client.set_u128(&handler, &fee_key_pos, &discounted_pos);
+                        ds_client.set_u128(&handler, &fee_key_neg, &discounted_neg);
+                        Some((original_fee_pos, original_fee_neg))
+                    } else {
+                        None
+                    }
+                };
 
                 // Issue #205: snapshot pre-increase state for event
                 let pos_key = position_key(
